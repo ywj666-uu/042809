@@ -1,6 +1,148 @@
 import numpy as np
 import pygame
 import time
+from typing import Dict, Optional, Tuple, Any
+
+from audio_effects import ExpressiveGuitarProcessor, AudioEffectsProcessor
+
+
+class ExpressiveAudioPlayer:
+    def __init__(self, sample_rate: int = 44100, buffer_size: int = 512):
+        self.sample_rate = sample_rate
+        self.buffer_size = buffer_size
+        
+        pygame.mixer.init(
+            frequency=sample_rate,
+            size=-16,
+            channels=2,
+            buffer=buffer_size
+        )
+        
+        self.guitar_processor = ExpressiveGuitarProcessor(sample_rate)
+        self.effects_processor = AudioEffectsProcessor(sample_rate)
+        
+        self.current_sound: Optional[pygame.mixer.Sound] = None
+        self.is_playing = False
+        self.current_expression: Dict[str, float] = {}
+        
+        self.reverb_amount = 0.25
+        self.distortion_amount = 0.0
+        self.brightness_override: Optional[float] = None
+    
+    def generate_expressive_tone(
+        self,
+        frequency: float,
+        velocity: float = 0.5,
+        string_idx: int = 3,
+        fret: int = 0,
+        duration: float = 1.5,
+        expression_params: Optional[Dict[str, Any]] = None
+    ) -> np.ndarray:
+        if expression_params is None:
+            expression_params = {}
+        
+        actual_velocity = expression_params.get('velocity', velocity)
+        actual_brightness = expression_params.get('brightness', 0.5)
+        
+        if self.brightness_override is not None:
+            actual_brightness = self.brightness_override
+        
+        wave = self.guitar_processor.generate_guitar_tone_with_expression(
+            frequency=frequency,
+            velocity=actual_velocity,
+            string_idx=string_idx,
+            fret=fret,
+            duration=duration,
+            brightness_override=actual_brightness,
+            reverb_amount=self.reverb_amount,
+            distortion_amount=self.distortion_amount
+        )
+        
+        return wave
+    
+    def play_note_with_expression(
+        self,
+        frequency: float,
+        velocity: float = 0.5,
+        string_idx: int = 3,
+        fret: int = 0,
+        duration: float = 1.5,
+        expression_params: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        if self.current_sound:
+            self.current_sound.stop()
+        
+        if frequency <= 0:
+            return {'status': 'error', 'message': 'Invalid frequency'}
+        
+        try:
+            wave = self.generate_expressive_tone(
+                frequency=frequency,
+                velocity=velocity,
+                string_idx=string_idx,
+                fret=fret,
+                duration=duration,
+                expression_params=expression_params
+            )
+            
+            if wave.ndim == 1:
+                stereo_wave = np.column_stack((wave, wave))
+            else:
+                stereo_wave = wave
+            
+            wave_bytes = stereo_wave.tobytes()
+            
+            self.current_sound = pygame.mixer.Sound(wave_bytes)
+            
+            actual_volume = expression_params.get('volume', 0.5) if expression_params else 0.5
+            self.current_sound.set_volume(actual_volume)
+            
+            self.current_sound.play()
+            self.is_playing = True
+            
+            if expression_params:
+                self.current_expression = expression_params.copy()
+            
+            expression_metrics = self.guitar_processor.get_expression_metrics(
+                expression_params.get('raw_velocity', velocity * 200) if expression_params else velocity * 200
+            )
+            
+            return {
+                'status': 'success',
+                'frequency': frequency,
+                'velocity': velocity,
+                'string': string_idx,
+                'fret': fret,
+                'expression_metrics': expression_metrics,
+                'user_params': expression_params
+            }
+            
+        except Exception as e:
+            return {'status': 'error', 'message': str(e)}
+    
+    def stop(self):
+        if self.current_sound:
+            self.current_sound.stop()
+        self.is_playing = False
+    
+    def set_reverb(self, amount: float):
+        self.reverb_amount = max(0.0, min(1.0, amount))
+    
+    def set_distortion(self, amount: float):
+        self.distortion_amount = max(0.0, min(1.0, amount))
+    
+    def set_brightness(self, brightness: float):
+        self.brightness_override = max(0.0, min(1.0, brightness)) if brightness is not None else None
+    
+    def set_volume(self, volume: float):
+        if self.current_sound and self.is_playing:
+            self.current_sound.set_volume(max(0.0, min(1.0, volume)))
+    
+    def quit(self):
+        pygame.mixer.quit()
+    
+    def get_current_expression(self) -> Dict[str, Any]:
+        return self.current_expression.copy()
 
 
 class AudioPlayer:
@@ -55,7 +197,9 @@ class AudioPlayer:
         
         wave = wave * volume
         
-        wave = wave / np.max(np.abs(wave)) * 32767
+        max_amp = np.max(np.abs(wave))
+        if max_amp > 0:
+            wave = wave / max_amp * 32767
         wave = wave.astype(np.int16)
         
         stereo_wave = np.column_stack((wave, wave))
