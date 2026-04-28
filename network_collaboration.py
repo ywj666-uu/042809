@@ -6,10 +6,12 @@ import struct
 import math
 import select
 import queue
+import concurrent.futures
 from typing import Dict, Tuple, Optional, List, Any, Callable, Union
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from collections import deque
 import uuid
+import copy
 
 
 class RobustJSONEncoder(json.JSONEncoder):
@@ -42,9 +44,13 @@ class RobustJSONEncoder(json.JSONEncoder):
             return tuple(self._sanitize_value(item) for item in obj)
         elif isinstance(obj, float):
             return self._sanitize_float(obj)
-        elif isinstance(obj, (np.ndarray, np.generic)):
-            return self._sanitize_float(float(obj))
         else:
+            try:
+                import numpy as np
+                if isinstance(obj, (np.ndarray, np.generic)):
+                    return self._sanitize_float(float(obj))
+            except ImportError:
+                pass
             return obj
     
     def _sanitize_dict(self, d: Dict) -> Dict:
@@ -96,7 +102,72 @@ def robust_json_loads(s: str, default_value: Any = None) -> Any:
         return default_value
 
 
-import numpy as np
+@dataclass
+class DrawCommand:
+    command_type: str
+    args: Tuple = field(default_factory=tuple)
+    kwargs: Dict = field(default_factory=dict)
+    
+    @classmethod
+    def rectangle(
+        cls, 
+        pt1: Tuple[int, int], 
+        pt2: Tuple[int, int], 
+        color: Tuple[int, int, int], 
+        thickness: int
+    ) -> 'DrawCommand':
+        return cls(
+            command_type='rectangle',
+            args=(pt1, pt2, color, thickness)
+        )
+    
+    @classmethod
+    def circle(
+        cls,
+        center: Tuple[int, int],
+        radius: int,
+        color: Tuple[int, int, int],
+        thickness: int
+    ) -> 'DrawCommand':
+        return cls(
+            command_type='circle',
+            args=(center, radius, color, thickness)
+        )
+    
+    @classmethod
+    def text(
+        cls,
+        text: str,
+        org: Tuple[int, int],
+        font_face: int,
+        font_scale: float,
+        color: Tuple[int, int, int],
+        thickness: int = 1
+    ) -> 'DrawCommand':
+        return cls(
+            command_type='text',
+            args=(text, org, font_face, font_scale, color, thickness)
+        )
+    
+    @classmethod
+    def add_weighted(
+        cls,
+        alpha: float,
+        beta: float = 0.2,
+        gamma: float = 0.0
+    ) -> 'DrawCommand':
+        return cls(
+            command_type='add_weighted',
+            args=(alpha, beta, gamma)
+        )
+
+
+@dataclass
+class RenderResult:
+    overlay: Any
+    commands: List[DrawCommand]
+    success: bool
+    error_message: Optional[str] = None
 
 
 @dataclass
@@ -196,15 +267,25 @@ class QueuedPacket:
     target_id: Optional[str] = None
     broadcast: bool = True
     created_time: float = 0.0
+    retry_count: int = 0
 
 
 class NonBlockingSender:
-    def __init__(self, packet_size: int = 4096, queue_size: int = 1000):
+    def __init__(
+        self, 
+        packet_size: int = 4096, 
+        queue_size: int = 1000,
+        max_workers: int = 2,
+        max_retries: int = 3
+    ):
         self.packet_size = packet_size
         self.send_queue: queue.Queue = queue.Queue(maxsize=queue_size)
+        self.max_workers = max_workers
+        self.max_retries = max_retries
         
         self.is_running = False
-        self.sender_thread: Optional[threading.Thread] = None
+        self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._futures: List[concurrent.futures.Future] = []
         
         self.lock = threading.Lock()
         
@@ -216,8 +297,11 @@ class NonBlockingSender:
             'packets_sent': 0,
             'packets_dropped': 0,
             'bytes_sent': 0,
-            'send_errors': 0
+            'send_errors': 0,
+            'retries': 0
         }
+        
+        self._cv = threading.Condition(self.lock)
     
     def configure(
         self,
@@ -239,13 +323,38 @@ class NonBlockingSender:
             return
         
         self.is_running = True
-        self.sender_thread = threading.Thread(target=self._sender_loop, daemon=True)
-        self.sender_thread.start()
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.max_workers,
+            thread_name_prefix='NetSender'
+        )
+        
+        for _ in range(self.max_workers):
+            future = self._executor.submit(self._sender_worker)
+            self._futures.append(future)
+        
+        print(f"[网络发送器] 已启动 {self.max_workers} 个工作线程")
     
     def stop(self):
         self.is_running = False
-        if self.sender_thread and self.sender_thread.is_alive():
-            self.sender_thread.join(timeout=2.0)
+        
+        with self.lock:
+            self._cv.notify_all()
+        
+        if self._futures:
+            try:
+                concurrent.futures.wait(
+                    self._futures, 
+                    timeout=2.0,
+                    return_when=concurrent.futures.ALL_COMPLETED
+                )
+            except Exception as e:
+                print(f"[网络发送器] 等待线程结束时出错: {e}")
+        
+        if self._executor:
+            self._executor.shutdown(wait=False)
+        
+        self._futures.clear()
+        print("[网络发送器] 已停止")
     
     def enqueue_packet(
         self,
@@ -258,28 +367,69 @@ class NonBlockingSender:
                 data=data,
                 target_id=target_id,
                 broadcast=broadcast,
-                created_time=time.time()
+                created_time=time.time(),
+                retry_count=0
             )
-            self.send_queue.put_nowait(packet)
+            
+            with self.lock:
+                if self.send_queue.full():
+                    try:
+                        self.send_queue.get_nowait()
+                        self.stats['packets_dropped'] += 1
+                    except queue.Empty:
+                        pass
+                
+                self.send_queue.put_nowait(packet)
+                self._cv.notify()
+            
             return True
-        except queue.Full:
+            
+        except Exception as e:
             with self.lock:
                 self.stats['packets_dropped'] += 1
             return False
     
-    def _sender_loop(self):
+    def _sender_worker(self):
         while self.is_running:
             try:
-                packet = self.send_queue.get(timeout=0.1)
-                self._send_packet(packet)
-                self.send_queue.task_done()
-            except queue.Empty:
-                continue
-            except Exception as e:
                 with self.lock:
-                    self.stats['send_errors'] += 1
+                    while self.send_queue.empty() and self.is_running:
+                        self._cv.wait(timeout=0.1)
+                    
+                    if not self.is_running:
+                        break
+                    
+                    try:
+                        packet = self.send_queue.get_nowait()
+                    except queue.Empty:
+                        continue
+                
+                self._send_packet_with_retry(packet)
+                
+            except Exception as e:
+                if self.is_running:
+                    with self.lock:
+                        self.stats['send_errors'] += 1
     
-    def _send_packet(self, packet: QueuedPacket):
+    def _send_packet_with_retry(self, packet: QueuedPacket):
+        while packet.retry_count < self.max_retries:
+            success = self._try_send_packet(packet)
+            
+            if success:
+                return
+            
+            packet.retry_count += 1
+            with self.lock:
+                self.stats['retries'] += 1
+            
+            if packet.retry_count < self.max_retries:
+                backoff = 0.01 * (2 ** packet.retry_count)
+                time.sleep(min(backoff, 0.1))
+        
+        with self.lock:
+            self.stats['packets_dropped'] += 1
+    
+    def _try_send_packet(self, packet: QueuedPacket) -> bool:
         with self.lock:
             sockets_to_send: Dict[str, socket.socket] = {}
             
@@ -293,32 +443,46 @@ class NonBlockingSender:
                     sockets_to_send = {'server': self.server_socket}
         
         if not sockets_to_send:
-            return
+            return True
         
-        for client_id, sock in sockets_to_send.items():
+        all_success = True
+        for client_id, sock in list(sockets_to_send.items()):
             try:
-                self._non_blocking_send(sock, packet.data)
+                success = self._non_blocking_send(sock, packet.data)
                 
-                with self.lock:
-                    self.stats['packets_sent'] += 1
-                    self.stats['bytes_sent'] += len(packet.data)
+                if success:
+                    with self.lock:
+                        self.stats['packets_sent'] += 1
+                        self.stats['bytes_sent'] += len(packet.data)
+                else:
+                    all_success = False
                     
             except Exception as e:
+                all_success = False
                 with self.lock:
                     self.stats['send_errors'] += 1
+        
+        return all_success
     
     def _non_blocking_send(self, sock: socket.socket, data: bytes) -> bool:
         total_sent = 0
         data_length = len(data)
+        timeout = 0.5
+        start_time = time.time()
         
         while total_sent < data_length:
             try:
+                elapsed = time.time() - start_time
+                if elapsed > timeout:
+                    return False
+                
+                remaining = timeout - elapsed
                 readable, writable, exceptional = select.select(
-                    [], [sock], [], 0.5
+                    [], [sock], [], min(remaining, 0.1)
                 )
                 
                 if not writable:
-                    return False
+                    continue
                 
                 sent = sock.send(data[total_sent:])
                 
@@ -341,10 +505,14 @@ class NonBlockingSender:
     
     def get_queue_size(self) -> int:
         return self.send_queue.qsize()
+    
+    def get_pending_count(self) -> int:
+        with self.lock:
+            return self.send_queue.qsize()
 
 
 class CollaborationManager:
-    def __init__(self, float_precision: int = 3):
+    def __init__(self, float_precision: int = 3, max_workers: int = 2):
         self.float_precision = float_precision
         
         self.local_player_id = str(uuid.uuid4())[:8]
@@ -365,7 +533,7 @@ class CollaborationManager:
         self.is_running = False
         self.lock = threading.Lock()
         
-        self.non_blocking_sender = NonBlockingSender()
+        self.non_blocking_sender = NonBlockingSender(max_workers=max_workers)
         
         self.sequence_number = 0
         
@@ -391,7 +559,9 @@ class CollaborationManager:
             'average_latency': 0.0,
             'packets_dropped': 0,
             'send_errors': 0,
-            'parse_errors': 0
+            'parse_errors': 0,
+            'retries': 0,
+            'queue_size': 0
         }
         
         self.use_5g_optimization = True
@@ -425,7 +595,7 @@ class CollaborationManager:
             
             print(f"[协奏模式] 服务器已启动，端口: {port}")
             print(f"[协奏模式] 本地玩家ID: {self.local_player_id}")
-            print(f"[协奏模式] 非阻塞发送线程已启动")
+            print(f"[协奏模式] 非阻塞发送器已启动 (ThreadPoolExecutor)")
             return True
             
         except Exception as e:
@@ -461,7 +631,7 @@ class CollaborationManager:
             
             print(f"[协奏模式] 已连接到服务器: {host}:{port}")
             print(f"[协奏模式] 本地玩家ID: {self.local_player_id}")
-            print(f"[协奏模式] 非阻塞发送线程已启动")
+            print(f"[协奏模式] 非阻塞发送器已启动 (ThreadPoolExecutor)")
             return True
             
         except Exception as e:
@@ -849,6 +1019,7 @@ class CollaborationManager:
             sender_stats = self.non_blocking_sender.get_stats()
             self.stats['packets_dropped'] = sender_stats['packets_dropped']
             self.stats['send_errors'] = sender_stats['send_errors']
+            self.stats['retries'] = sender_stats['retries']
             self.stats['queue_size'] = self.non_blocking_sender.get_queue_size()
             
             return self.stats.copy()
@@ -878,6 +1049,8 @@ class CollaborationManager:
 
 
 class CollaborationVisualizer:
+    FONT_HERSHEY_SIMPLEX = 0
+    
     def __init__(self, canvas_size: Optional[Tuple[int, int]] = None):
         self._canvas_width: int = 1280
         self._canvas_height: int = 720
@@ -902,6 +1075,22 @@ class CollaborationVisualizer:
             'border': 2,
             'fill': -1,
         }
+        
+        self._cv2_available: Optional[bool] = None
+        self._cv2_module = None
+    
+    def _ensure_cv2(self) -> bool:
+        if self._cv2_available is not None:
+            return self._cv2_available
+        
+        try:
+            import cv2
+            self._cv2_module = cv2
+            self._cv2_available = True
+            return True
+        except ImportError:
+            self._cv2_available = False
+            return False
     
     def set_canvas_size(self, canvas_size: Tuple[int, int]):
         self._canvas_width = max(100, canvas_size[0])
@@ -925,18 +1114,27 @@ class CollaborationVisualizer:
         collab_manager: CollaborationManager,
         local_hand_pos: Optional[Dict[str, Tuple[float, float]]] = None,
         canvas_size: Optional[Tuple[int, int]] = None
-    ) -> np.ndarray:
+    ) -> RenderResult:
         try:
+            if not self._ensure_cv2():
+                return RenderResult(
+                    overlay=img,
+                    commands=[],
+                    success=False,
+                    error_message="OpenCV 不可用"
+                )
+            
+            cv2 = self._cv2_module
+            
             if canvas_size:
                 self.set_canvas_size(canvas_size)
             
-            h, w = img.shape[:2]
-            if h != self._canvas_height or w != self._canvas_width:
-                self.set_canvas_size((w, h))
+            if img is not None:
+                h, w = img.shape[:2]
+                if h != self._canvas_height or w != self._canvas_width:
+                    self.set_canvas_size((w, h))
             
-            import cv2
-            
-            overlay = img.copy()
+            commands: List[DrawCommand] = []
             
             players = collab_manager.get_all_players()
             stats = collab_manager.get_stats()
@@ -955,46 +1153,42 @@ class CollaborationVisualizer:
             line_spacing = int(self._canvas_height * 0.03)
             padding = int(self._canvas_width * 0.01)
             
-            cv2.rectangle(
-                overlay,
-                (panel_x, panel_y),
-                (panel_x + panel_w, panel_y + panel_h),
-                (30, 30, 30),
-                self._line_thicknesses['fill']
-            )
+            commands.append(DrawCommand.rectangle(
+                pt1=(panel_x, panel_y),
+                pt2=(panel_x + panel_w, panel_y + panel_h),
+                color=(30, 30, 30),
+                thickness=self._line_thicknesses['fill']
+            ))
             
             border_color = (0, 255, 100) if is_connected else (150, 150, 150)
-            cv2.rectangle(
-                overlay,
-                (panel_x, panel_y),
-                (panel_x + panel_w, panel_y + panel_h),
-                border_color,
-                self._line_thicknesses['border']
-            )
+            commands.append(DrawCommand.rectangle(
+                pt1=(panel_x, panel_y),
+                pt2=(panel_x + panel_w, panel_y + panel_h),
+                color=border_color,
+                thickness=self._line_thicknesses['border']
+            ))
             
             mode_text = "服务器模式" if is_server else "客户端模式"
             status_text = "✓ 已连接" if is_connected else "✗ 未连接"
             
             try:
-                cv2.putText(
-                    overlay,
-                    f"🎵 跨时空协奏 [{mode_text}] {status_text}",
-                    (panel_x + padding, panel_y + line_spacing),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    normal_scale,
-                    border_color,
-                    1
-                )
+                commands.append(DrawCommand.text(
+                    text=f"🎵 跨时空协奏 [{mode_text}] {status_text}",
+                    org=(panel_x + padding, panel_y + line_spacing),
+                    font_face=cv2.FONT_HERSHEY_SIMPLEX,
+                    font_scale=normal_scale,
+                    color=border_color,
+                    thickness=1
+                ))
                 
-                cv2.putText(
-                    overlay,
-                    f"本地玩家: {collab_manager.local_player_name}",
-                    (panel_x + padding, panel_y + line_spacing * 2),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    small_scale,
-                    (200, 200, 200),
-                    1
-                )
+                commands.append(DrawCommand.text(
+                    text=f"本地玩家: {collab_manager.local_player_name}",
+                    org=(panel_x + padding, panel_y + line_spacing * 2),
+                    font_face=cv2.FONT_HERSHEY_SIMPLEX,
+                    font_scale=small_scale,
+                    color=(200, 200, 200),
+                    thickness=1
+                ))
                 
                 if players:
                     player_y = panel_y + line_spacing * 3
@@ -1005,70 +1199,86 @@ class CollaborationVisualizer:
                         status = "活跃" if player.is_active else "断开"
                         latency_text = f"{player.latency:.1f}ms" if player.latency > 0 else "N/A"
                         
-                        cv2.putText(
-                            overlay,
-                            f"  {player.player_name}: {status} | {latency_text}",
-                            (panel_x + padding, player_y + i * line_spacing),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            small_scale * 0.9,
-                            player.color,
-                            1
-                        )
+                        commands.append(DrawCommand.text(
+                            text=f"  {player.player_name}: {status} | {latency_text}",
+                            org=(panel_x + padding, player_y + i * line_spacing),
+                            font_face=cv2.FONT_HERSHEY_SIMPLEX,
+                            font_scale=small_scale * 0.9,
+                            color=player.color,
+                            thickness=1
+                        ))
                 else:
-                    cv2.putText(
-                        overlay,
-                        "  等待其他玩家连接...",
-                        (panel_x + padding, panel_y + line_spacing * 3),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        small_scale * 0.9,
-                        (150, 150, 150),
-                        1
-                    )
+                    commands.append(DrawCommand.text(
+                        text="  等待其他玩家连接...",
+                        org=(panel_x + padding, panel_y + line_spacing * 3),
+                        font_face=cv2.FONT_HERSHEY_SIMPLEX,
+                        font_scale=small_scale * 0.9,
+                        color=(150, 150, 150),
+                        thickness=1
+                    ))
                 
                 stats_y = panel_y + panel_h - line_spacing // 2
                 queue_size = stats.get('queue_size', 0)
-                cv2.putText(
-                    overlay,
-                    f"发送: {stats['packets_sent']} | 接收: {stats['packets_received']} | 延迟: {stats['average_latency']:.1f}ms | 队列: {queue_size}",
-                    (panel_x + padding, stats_y),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    small_scale * 0.8,
-                    (100, 150, 255),
-                    1
-                )
+                commands.append(DrawCommand.text(
+                    text=f"发送: {stats['packets_sent']} | 接收: {stats['packets_received']} | 延迟: {stats['average_latency']:.1f}ms | 队列: {queue_size}",
+                    org=(panel_x + padding, stats_y),
+                    font_face=cv2.FONT_HERSHEY_SIMPLEX,
+                    font_scale=small_scale * 0.8,
+                    color=(100, 150, 255),
+                    thickness=1
+                ))
                 
                 if is_connected and local_hand_pos:
-                    self._render_remote_hands(
-                        overlay,
+                    hand_commands = self._create_remote_hand_commands(
                         collab_manager,
                         small_scale
                     )
+                    commands.extend(hand_commands)
                 
-                alpha = 0.8
-                cv2.addWeighted(overlay, alpha, img, 1 - alpha, 0, img)
+                commands.append(DrawCommand.add_weighted(alpha=0.8))
                 
             except Exception as e:
-                print(f"[协奏可视化] 绘制文本失败: {e}")
-                return img
+                print(f"[协奏可视化] 创建绘制指令失败: {e}")
+                return RenderResult(
+                    overlay=img,
+                    commands=commands,
+                    success=False,
+                    error_message=str(e)
+                )
             
-            return img
+            return RenderResult(
+                overlay=img,
+                commands=commands,
+                success=True
+            )
             
         except ImportError as e:
-            print(f"[协奏可视化] OpenCV 导入失败: {e}")
-            return img
+            return RenderResult(
+                overlay=img,
+                commands=[],
+                success=False,
+                error_message=f"OpenCV 导入失败: {e}"
+            )
         except Exception as e:
-            print(f"[协奏可视化] 渲染失败: {e}")
-            return img
+            return RenderResult(
+                overlay=img,
+                commands=[],
+                success=False,
+                error_message=f"渲染失败: {e}"
+            )
     
-    def _render_remote_hands(
+    def _create_remote_hand_commands(
         self,
-        overlay,
         collab_manager: CollaborationManager,
         text_scale: float
-    ):
+    ) -> List[DrawCommand]:
+        commands: List[DrawCommand] = []
+        
         try:
-            import cv2
+            if not self._ensure_cv2():
+                return commands
             
+            cv2 = self._cv2_module
             players = collab_manager.get_all_players()
             
             for player_id, player in players.items():
@@ -1085,27 +1295,107 @@ class CollaborationVisualizer:
                     hand_radius_large = int(self._canvas_width * 0.012)
                     hand_radius_small = int(self._canvas_width * 0.009)
                     
-                    cv2.circle(overlay, (lx, ly), hand_radius_large, color, -1)
-                    cv2.circle(overlay, (lx, ly), hand_radius_large, (255, 255, 255), 2)
+                    commands.append(DrawCommand.circle(
+                        center=(lx, ly),
+                        radius=hand_radius_large,
+                        color=color,
+                        thickness=-1
+                    ))
+                    commands.append(DrawCommand.circle(
+                        center=(lx, ly),
+                        radius=hand_radius_large,
+                        color=(255, 255, 255),
+                        thickness=2
+                    ))
                     
-                    cv2.circle(overlay, (rx, ry), hand_radius_small, color, -1)
-                    cv2.circle(overlay, (rx, ry), hand_radius_small, (255, 255, 255), 2)
+                    commands.append(DrawCommand.circle(
+                        center=(rx, ry),
+                        radius=hand_radius_small,
+                        color=color,
+                        thickness=-1
+                    ))
+                    commands.append(DrawCommand.circle(
+                        center=(rx, ry),
+                        radius=hand_radius_small,
+                        color=(255, 255, 255),
+                        thickness=2
+                    ))
                     
                     try:
                         text_x = lx - int(self._canvas_width * 0.023)
                         text_y = ly - int(self._canvas_height * 0.028)
                         
-                        cv2.putText(
-                            overlay,
-                            player.player_name,
-                            (text_x, text_y),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            text_scale * 0.9,
-                            color,
-                            1
-                        )
+                        commands.append(DrawCommand.text(
+                            text=player.player_name,
+                            org=(text_x, text_y),
+                            font_face=cv2.FONT_HERSHEY_SIMPLEX,
+                            font_scale=text_scale * 0.9,
+                            color=color,
+                            thickness=1
+                        ))
                     except:
                         pass
                         
         except Exception as e:
-            print(f"[协奏可视化] 绘制远程手部失败: {e}")
+            print(f"[协奏可视化] 创建手部绘制指令失败: {e}")
+        
+        return commands
+    
+    @staticmethod
+    def apply_commands(
+        img,
+        commands: List[DrawCommand],
+        base_alpha: float = 0.8
+    ):
+        try:
+            import cv2
+            
+            if commands:
+                overlay = img.copy()
+                
+                for cmd in commands:
+                    if cmd.command_type == 'rectangle':
+                        pt1, pt2, color, thickness = cmd.args
+                        cv2.rectangle(overlay, pt1, pt2, color, thickness)
+                    
+                    elif cmd.command_type == 'circle':
+                        center, radius, color, thickness = cmd.args
+                        cv2.circle(overlay, center, radius, color, thickness)
+                    
+                    elif cmd.command_type == 'text':
+                        text, org, font_face, font_scale, color, thickness = cmd.args
+                        cv2.putText(overlay, text, org, font_face, font_scale, color, thickness)
+                    
+                    elif cmd.command_type == 'add_weighted':
+                        alpha = cmd.args[0] if cmd.args else base_alpha
+                        beta = 1.0 - alpha
+                        gamma = cmd.args[2] if len(cmd.args) > 2 else 0.0
+                        
+                        cv2.addWeighted(overlay, alpha, img, beta, gamma, img)
+                        overlay = img.copy()
+                
+                has_add_weighted = any(c.command_type == 'add_weighted' for c in commands)
+                if not has_add_weighted and 'overlay' in dir():
+                    cv2.addWeighted(overlay, base_alpha, img, 1.0 - base_alpha, 0, img)
+            
+            return img
+            
+        except ImportError:
+            return img
+        except Exception as e:
+            print(f"[协奏可视化] 应用绘制指令失败: {e}")
+            return img
+    
+    def render_and_apply(
+        self,
+        img,
+        collab_manager: CollaborationManager,
+        local_hand_pos: Optional[Dict[str, Tuple[float, float]]] = None,
+        canvas_size: Optional[Tuple[int, int]] = None
+    ):
+        result = self.render(img, collab_manager, local_hand_pos, canvas_size)
+        
+        if result.success and result.commands:
+            return self.apply_commands(img, result.commands)
+        
+        return img
