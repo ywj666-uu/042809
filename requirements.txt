@@ -3,3 +3,10 @@ mediapipe>=0.8.0
 numpy>=1.19.0
 pygame>=2.0.0
 scipy>=1.6.0
+
+# 可选依赖（用于高级功能）
+# numba>=0.53.0          # 用于计算加速波形生成（已内联在 audio_effects.py 中优化
+# pyserial>=3.5.0          # 用于触觉反馈手套串口通信
+# websockets>=10.0           # 用于5G低延迟协奏（可选替代socket）
+# sounddevice>=0.4.0         # 用于低延迟音频输出
+# opencv-contrib-python>=4.5.0 # 用于OpenCV高级功能
