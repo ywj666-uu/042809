@@ -4,7 +4,6 @@ import numpy as np
 from hand_detector import HandDetector
 from air_guitar import AirGuitar
 from audio_player import ExpressiveAudioPlayer, GuitarSoundGenerator
-from signal_processing import ExpressionAnalyzer
 
 
 def main():
@@ -16,7 +15,6 @@ def main():
     air_guitar = AirGuitar(width=1280, height=720)
     audio_player = ExpressiveAudioPlayer(sample_rate=44100, buffer_size=1024)
     sound_generator = GuitarSoundGenerator()
-    expression_analyzer = ExpressionAnalyzer()
     
     p_time = 0
     current_note_info = None

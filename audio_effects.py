@@ -340,6 +340,89 @@ class AudioEffectsProcessor:
         return distorted
 
 
+class ExpressionMapping:
+    VELOCITY_MIN = 0.0
+    VELOCITY_MAX = 200.0
+    BRIGHTNESS_MIN = 0.3
+    BRIGHTNESS_MAX = 1.0
+    
+    @staticmethod
+    def velocity_to_volume(velocity: float) -> float:
+        normalized_velocity = np.clip(
+            (velocity - ExpressionMapping.VELOCITY_MIN) / 
+            (ExpressionMapping.VELOCITY_MAX - ExpressionMapping.VELOCITY_MIN),
+            0.0, 1.0
+        )
+        
+        volume = 0.2 + 0.8 * (normalized_velocity ** 0.7)
+        
+        return float(np.clip(volume, 0.0, 1.0))
+    
+    @staticmethod
+    def velocity_to_brightness(velocity: float) -> float:
+        normalized_velocity = np.clip(
+            (velocity - ExpressionMapping.VELOCITY_MIN) / 
+            (ExpressionMapping.VELOCITY_MAX - ExpressionMapping.VELOCITY_MIN),
+            0.0, 1.0
+        )
+        
+        brightness = ExpressionMapping.BRIGHTNESS_MIN + \
+            (ExpressionMapping.BRIGHTNESS_MAX - ExpressionMapping.BRIGHTNESS_MIN) * normalized_velocity
+        
+        return float(brightness)
+    
+    @staticmethod
+    def velocity_to_harmonic_decay(velocity: float) -> float:
+        normalized_velocity = np.clip(
+            (velocity - ExpressionMapping.VELOCITY_MIN) / 
+            (ExpressionMapping.VELOCITY_MAX - ExpressionMapping.VELOCITY_MIN),
+            0.0, 1.0
+        )
+        
+        decay = 0.5 + 0.45 * normalized_velocity
+        
+        return float(decay)
+    
+    @staticmethod
+    def velocity_to_attack_time(velocity: float) -> float:
+        normalized_velocity = np.clip(
+            (velocity - ExpressionMapping.VELOCITY_MIN) / 
+            (ExpressionMapping.VELOCITY_MAX - ExpressionMapping.VELOCITY_MIN),
+            0.0, 1.0
+        )
+        
+        attack = 0.03 - 0.02 * normalized_velocity
+        
+        return float(max(0.005, attack))
+    
+    @staticmethod
+    def analyze_expression(velocity: float) -> Dict[str, float]:
+        normalized_velocity = np.clip(
+            (velocity - ExpressionMapping.VELOCITY_MIN) / 
+            (ExpressionMapping.VELOCITY_MAX - ExpressionMapping.VELOCITY_MIN),
+            0.0, 1.0
+        )
+        
+        volume = 0.2 + 0.8 * (normalized_velocity ** 0.7)
+        volume = float(np.clip(volume, 0.0, 1.0))
+        
+        brightness = ExpressionMapping.BRIGHTNESS_MIN + \
+            (ExpressionMapping.BRIGHTNESS_MAX - ExpressionMapping.BRIGHTNESS_MIN) * normalized_velocity
+        
+        harmonic_decay = 0.5 + 0.45 * normalized_velocity
+        
+        attack_time = 0.03 - 0.02 * normalized_velocity
+        attack_time = float(max(0.005, attack_time))
+        
+        return {
+            'volume': volume,
+            'brightness': float(brightness),
+            'harmonic_decay': float(harmonic_decay),
+            'attack_time': attack_time,
+            'normalized_velocity': float(normalized_velocity)
+        }
+
+
 class ExpressiveGuitarProcessor:
     def __init__(self, sample_rate: int = 44100):
         self.sample_rate = sample_rate
@@ -355,6 +438,46 @@ class ExpressiveGuitarProcessor:
         }
         
         self.open_notes = np.array([82.41, 110.00, 146.83, 196.00, 246.94, 329.63])
+        self.note_names = np.array(['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'])
+        
+    def _generate_harmonics_vectorized(
+        self,
+        frequency: float,
+        num_samples: int,
+        t: np.ndarray,
+        volume: float,
+        brightness: float,
+        harmonic_decay: float
+    ) -> np.ndarray:
+        nyquist = self.sample_rate / 2
+        
+        max_harmonic = int(nyquist / frequency)
+        if max_harmonic < 1:
+            return np.zeros(num_samples, dtype=np.float64)
+        
+        harmonic_count = min(max_harmonic, 12)
+        
+        harmonics = np.arange(1, harmonic_count + 1, dtype=np.float64)
+        harmonic_frequencies = harmonics * frequency
+        
+        harmonic_brightness_factor = 1.0 + (brightness - 0.5) * 0.5
+        
+        decay_factors = (harmonic_decay ** (harmonics - 1)) * harmonic_brightness_factor
+        amplitudes = volume * decay_factors / harmonics
+        
+        amplitudes[0] *= 1.5
+        if harmonic_count >= 2:
+            amplitudes[1] *= 1.2
+        
+        phases = np.random.rand(harmonic_count) * 2 * np.pi
+        
+        wave = np.zeros(num_samples, dtype=np.float64)
+        
+        for i in range(harmonic_count):
+            if harmonic_frequencies[i] < nyquist:
+                wave += amplitudes[i] * np.sin(2 * np.pi * harmonic_frequencies[i] * t + phases[i])
+        
+        return wave
     
     def generate_guitar_tone_with_expression(
         self,
@@ -372,37 +495,23 @@ class ExpressiveGuitarProcessor:
         
         timbre = self.string_timbres.get(string_idx, self.string_timbres[3])
         
-        from signal_processing import ExpressionAnalyzer
-        expr = ExpressionAnalyzer()
-        expression_params = expr.analyze_expression_batch(np.array([velocity]))
+        expression = ExpressionMapping.analyze_expression(velocity * 200.0)
         
-        volume = float(expression_params['volume'][0])
-        brightness = brightness_override if brightness_override is not None else float(expression_params['brightness'][0])
-        harmonic_decay = float(expression_params['harmonic_decay'][0])
-        attack_time = float(expression_params['attack_time'][0])
+        volume = expression['volume']
+        brightness = brightness_override if brightness_override is not None else expression['brightness']
+        harmonic_decay = expression['harmonic_decay']
+        attack_time = expression['attack_time']
         
         brightness = (brightness + timbre['base_brightness']) / 2
         
-        wave = np.zeros(num_samples, dtype=np.float64)
-        
-        harmonic_count = 12
-        for harmonic in range(1, harmonic_count + 1):
-            harmonic_freq = harmonic * frequency
-            if harmonic_freq >= self.sample_rate / 2:
-                continue
-            
-            harmonic_brightness_factor = 1.0 + (brightness - 0.5) * 0.5
-            
-            decay = harmonic_decay ** (harmonic - 1) * harmonic_brightness_factor
-            amplitude = volume * decay / harmonic
-            
-            if harmonic == 1:
-                amplitude *= 1.5
-            elif harmonic == 2:
-                amplitude *= 1.2
-            
-            phase_offset = np.random.random() * 2 * np.pi
-            wave += amplitude * np.sin(2 * np.pi * harmonic_freq * t + phase_offset)
+        wave = self._generate_harmonics_vectorized(
+            frequency=frequency,
+            num_samples=num_samples,
+            t=t,
+            volume=volume,
+            brightness=brightness,
+            harmonic_decay=harmonic_decay
+        )
         
         decay_time = 0.15 + 0.1 * (1 - velocity)
         sustain_level = 0.3 + 0.2 * velocity
@@ -450,14 +559,19 @@ class ExpressiveGuitarProcessor:
         return wave
     
     def get_expression_metrics(self, velocity: float) -> Dict[str, float]:
-        from signal_processing import ExpressionAnalyzer
-        expr = ExpressionAnalyzer()
-        params = expr.analyze_expression_batch(np.array([velocity]))
+        return ExpressionMapping.analyze_expression(velocity * 200.0)
+    
+    def get_note_name(self, frequency: float, string_idx: int = 0) -> str:
+        if string_idx < 0 or string_idx >= 6 or frequency <= 0:
+            return "Unknown"
         
-        return {
-            'normalized_velocity': float(params['normalized_velocity'][0]),
-            'volume': float(params['volume'][0]),
-            'brightness': float(params['brightness'][0]),
-            'harmonic_decay': float(params['harmonic_decay'][0]),
-            'attack_time': float(params['attack_time'][0])
-        }
+        base_freq = self.open_notes[string_idx]
+        
+        semitones = np.round(12 * np.log2(frequency / base_freq))
+        
+        base_note_idx = np.array([4, 9, 2, 7, 11, 4])[string_idx]
+        
+        note_idx = int((base_note_idx + semitones) % 12)
+        octave = int(2 + (base_note_idx + semitones) // 12)
+        
+        return f"{self.note_names[note_idx]}{octave}"
