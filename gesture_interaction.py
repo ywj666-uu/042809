@@ -1,8 +1,8 @@
 import cv2
 import numpy as np
 import mediapipe as mp
-from typing import Dict, Tuple, Optional, List, Any, Callable, Hashable
-from dataclasses import dataclass, field, replace
+from typing import Dict, Tuple, Optional, List, Any, Callable
+from dataclasses import dataclass, field
 from collections import deque
 from functools import lru_cache
 import time
@@ -126,21 +126,52 @@ class ColorConfig:
     RIPPLE: Tuple[int, int, int] = (255, 255, 0)
 
 
-@dataclass
-class CachedRenderProps:
-    current_size: int = 0
-    inner_size: int = 0
-    fade_alpha: float = 1.0
-    color_faded: Tuple[int, int, int] = (0, 0, 0)
-    line_length: int = 0
-    line_width: int = 0
-    circle_width: int = 0
-    pulse_size: int = 0
-    corner_size: int = 0
-    border_width: int = 0
+@dataclass(frozen=True)
+class SystemConfig:
+    gesture: GestureConfig = field(default_factory=GestureConfig)
+    render: RenderConfig = field(default_factory=RenderConfig)
+    effect: EffectConfig = field(default_factory=EffectConfig)
+    color: ColorConfig = field(default_factory=ColorConfig)
 
-    def is_valid(self) -> bool:
-        return self.current_size > 0
+    @classmethod
+    def create_default(cls) -> 'SystemConfig':
+        return cls()
+
+    def with_gesture(self, **kwargs) -> 'SystemConfig':
+        new_gesture = GestureConfig(**{
+            **self.gesture.__dict__,
+            **kwargs
+        })
+        return SystemConfig(
+            gesture=new_gesture,
+            render=self.render,
+            effect=self.effect,
+            color=self.color
+        )
+
+    def with_effect(self, **kwargs) -> 'SystemConfig':
+        new_effect = EffectConfig(**{
+            **self.effect.__dict__,
+            **kwargs
+        })
+        return SystemConfig(
+            gesture=self.gesture,
+            render=self.render,
+            effect=new_effect,
+            color=self.color
+        )
+
+    def with_color(self, **kwargs) -> 'SystemConfig':
+        new_color = ColorConfig(**{
+            **self.color.__dict__,
+            **kwargs
+        })
+        return SystemConfig(
+            gesture=self.gesture,
+            render=self.render,
+            effect=self.effect,
+            color=new_color
+        )
 
 
 @dataclass
@@ -172,102 +203,29 @@ class VisualEffect:
     start_time: float
     params: Dict[str, Any] = field(default_factory=dict)
 
-    _cached_props: Dict[float, CachedRenderProps] = field(default_factory=dict, repr=False)
-    _effect_config: EffectConfig = field(default_factory=EffectConfig, repr=False)
-    _color_config: ColorConfig = field(default_factory=ColorConfig, repr=False)
 
-    def set_configs(self, effect_config: EffectConfig, color_config: ColorConfig):
-        self._effect_config = effect_config
-        self._color_config = color_config
-
-    def get_cached_props(self, progress: float) -> CachedRenderProps:
-        rounded_progress = round(progress, 3)
-        if rounded_progress in self._cached_props:
-            return self._cached_props[rounded_progress]
-
-        props = self._calculate_render_props(progress)
-        self._cached_props[rounded_progress] = props
-        return props
-
-    def _calculate_render_props(self, progress: float) -> CachedRenderProps:
-        config = self._effect_config
-        props = CachedRenderProps()
-
-        if self.effect_type == 'pluck':
-            velocity = self.params.get('velocity', 0.5)
-            props.current_size = int(self.size * (1 - progress * config.PLUCK_SIZE_PROGRESS_DECAY))
-            props.fade_alpha = self.opacity * (1 - progress * config.PLUCK_OPACITY_PROGRESS_DECAY)
-            props.color_faded = self._interpolate_color_alpha(self.color, props.fade_alpha)
-            props.line_length = int(config.PLUCK_LINE_BASE + velocity * config.PLUCK_LINE_VELOCITY_SCALE)
-            props.line_width = max(config.PLUCK_LINE_WIDTH_BASE, int(velocity * config.PLUCK_LINE_WIDTH_SCALE))
-            props.circle_width = max(config.PLUCK_CIRCLE_WIDTH_BASE, int(velocity * config.PLUCK_CIRCLE_WIDTH_SCALE))
-
-        elif self.effect_type == 'note':
-            volume = self.params.get('volume', 0.5)
-            props.current_size = int(self.size * (1 + progress * config.NOTE_SIZE_PROGRESS_GROWTH))
-            props.fade_alpha = self.opacity * (1 - progress * config.NOTE_OPACITY_PROGRESS_DECAY)
-            props.inner_size = int(props.current_size * config.NOTE_INNER_RATIO)
-            props.line_width = max(config.NOTE_CIRCLE_WIDTH_BASE, int(volume * config.NOTE_CIRCLE_WIDTH_SCALE))
-
-        elif self.effect_type == 'ripple':
-            max_size = self.params.get('max_size', config.RIPPLE_MAX_SIZE_BASE)
-            props.current_size = int(max_size * progress)
-            props.fade_alpha = self.opacity * (1 - progress)
-            props.color_faded = self._interpolate_color_alpha(self.color, props.fade_alpha)
-            props.line_width = max(config.RIPPLE_THICKNESS_BASE, int((1 - progress) * config.RIPPLE_THICKNESS_SCALE))
-
-        elif self.effect_type == 'pinch':
-            props.current_size = int(self.size * (1 - progress * config.PINCH_SIZE_PROGRESS_DECAY))
-            props.inner_size = int(props.current_size * config.PINCH_INNER_RATIO)
-
-        elif self.effect_type == 'building_highlight':
-            confidence = self.params.get('confidence', 0.5)
-            props.pulse_size = int(config.BUILDING_PULSE_AMPLITUDE * math.sin(progress * math.pi * config.BUILDING_PULSE_FREQUENCY))
-            props.border_width = max(config.BUILDING_BORDER_WIDTH_BASE, int(confidence * config.BUILDING_BORDER_WIDTH_SCALE))
-            props.corner_size = int(config.BUILDING_CORNER_SIZE_BASE + confidence * config.BUILDING_CORNER_SIZE_SCALE)
-
-        return props
-
-    @staticmethod
-    def _interpolate_color_alpha(color: Tuple[int, int, int], alpha: float) -> Tuple[int, int, int]:
-        clamped_alpha = max(0.0, min(1.0, alpha))
-        return tuple(int(c * clamped_alpha) for c in color)
-
-    def should_show_text(self, progress: float, config: RenderConfig) -> bool:
-        return progress < config.TEXT_PROGRESS_THRESHOLD
-
-    def get_text_position(self, center: Tuple[int, int], current_size: int, config: RenderConfig) -> Tuple[int, int]:
-        x, y = center
-        return (x - config.TEXT_OFFSET_X, y - current_size - config.TEXT_OFFSET_Y)
-
-    def get_corners(self) -> List[Tuple[int, int]]:
-        if self.effect_type != 'building_highlight':
-            return []
-        bbox = self.params.get('bounding_box', (0, 0, 100, 100))
-        x1, y1, x2, y2 = bbox
-        return [(x1, y1), (x2, y1), (x1, y2), (x2, y2)]
-
-    def get_text_label(self, config: RenderConfig) -> str:
-        if self.effect_type == 'note':
-            note_name = self.params.get('note_name', '')
-            frequency = self.params.get('frequency', 0)
-            if note_name:
-                return f"{note_name} ({int(frequency)}Hz)"
-        elif self.effect_type == 'building_highlight':
-            landmark_name = self.params.get('landmark_name', '')
-            confidence = self.params.get('confidence', 0.5)
-            if landmark_name:
-                return f"{landmark_name} ({confidence:.1%})"
-        return ""
-
-    def get_bounding_box(self) -> Tuple[int, int, int, int]:
-        return self.params.get('bounding_box', (0, 0, 100, 100))
+@dataclass
+class EffectRenderProps:
+    current_size: int = 0
+    inner_size: int = 0
+    fade_alpha: float = 1.0
+    line_length: int = 0
+    line_width: int = 0
+    circle_width: int = 0
+    pulse_size: int = 0
+    corner_size: int = 0
+    border_width: int = 0
+    should_show_text: bool = False
+    text_label: str = ""
+    text_position: Tuple[int, int] = (0, 0)
+    bounding_box: Tuple[int, int, int, int] = (0, 0, 0, 0)
+    corners: List[Tuple[int, int]] = field(default_factory=list)
 
 
 class GeometryCache:
     @staticmethod
     @lru_cache(maxsize=128)
-    def calculate_waveform_points_cached(
+    def calculate_waveform_points(
         start_x: int,
         start_y: int,
         dx: float,
@@ -288,28 +246,235 @@ class GeometryCache:
         return tuple(points)
 
     @staticmethod
-    @lru_cache(maxsize=256)
-    def interpolate_color_cached(
-        color_r: int,
-        color_g: int,
-        color_b: int,
-        alpha: float
-    ) -> Tuple[int, int, int]:
-        clamped_alpha = max(0.0, min(1.0, alpha))
-        return (
-            int(color_r * clamped_alpha),
-            int(color_g * clamped_alpha),
-            int(color_b * clamped_alpha)
-        )
-
-    @staticmethod
     @lru_cache(maxsize=64)
-    def calculate_pulse_size_cached(
+    def calculate_pulse_size(
         progress: float,
         amplitude: float,
         frequency: float
     ) -> int:
         return int(amplitude * math.sin(progress * math.pi * frequency))
+
+
+class EffectRenderer:
+    @staticmethod
+    def calculate_props(
+        effect: VisualEffect,
+        progress: float,
+        config: SystemConfig
+    ) -> EffectRenderProps:
+        props = EffectRenderProps()
+        effect_config = config.effect
+        render_config = config.render
+
+        if effect.effect_type == 'pluck':
+            velocity = effect.params.get('velocity', 0.5)
+            props.current_size = int(effect.size * (1 - progress * effect_config.PLUCK_SIZE_PROGRESS_DECAY))
+            props.fade_alpha = effect.opacity * (1 - progress * effect_config.PLUCK_OPACITY_PROGRESS_DECAY)
+            props.line_length = int(effect_config.PLUCK_LINE_BASE + velocity * effect_config.PLUCK_LINE_VELOCITY_SCALE)
+            props.line_width = max(effect_config.PLUCK_LINE_WIDTH_BASE, int(velocity * effect_config.PLUCK_LINE_WIDTH_SCALE))
+            props.circle_width = max(effect_config.PLUCK_CIRCLE_WIDTH_BASE, int(velocity * effect_config.PLUCK_CIRCLE_WIDTH_SCALE))
+
+        elif effect.effect_type == 'note':
+            volume = effect.params.get('volume', 0.5)
+            props.current_size = int(effect.size * (1 + progress * effect_config.NOTE_SIZE_PROGRESS_GROWTH))
+            props.fade_alpha = effect.opacity * (1 - progress * effect_config.NOTE_OPACITY_PROGRESS_DECAY)
+            props.inner_size = int(props.current_size * effect_config.NOTE_INNER_RATIO)
+            props.line_width = max(effect_config.NOTE_CIRCLE_WIDTH_BASE, int(volume * effect_config.NOTE_CIRCLE_WIDTH_SCALE))
+            props.should_show_text = progress < render_config.TEXT_PROGRESS_THRESHOLD
+            if props.should_show_text:
+                props.text_label = EffectRenderer._get_note_text_label(effect)
+                if props.text_label:
+                    props.text_position = (
+                        effect.position[0] - render_config.TEXT_OFFSET_X,
+                        effect.position[1] - props.current_size - render_config.TEXT_OFFSET_Y
+                    )
+
+        elif effect.effect_type == 'ripple':
+            max_size = effect.params.get('max_size', effect_config.RIPPLE_MAX_SIZE_BASE)
+            props.current_size = int(max_size * progress)
+            props.fade_alpha = effect.opacity * (1 - progress)
+            props.line_width = max(effect_config.RIPPLE_THICKNESS_BASE, int((1 - progress) * effect_config.RIPPLE_THICKNESS_SCALE))
+
+        elif effect.effect_type == 'pinch':
+            props.current_size = int(effect.size * (1 - progress * effect_config.PINCH_SIZE_PROGRESS_DECAY))
+            props.inner_size = int(props.current_size * effect_config.PINCH_INNER_RATIO)
+
+        elif effect.effect_type == 'building_highlight':
+            confidence = effect.params.get('confidence', 0.5)
+            props.bounding_box = effect.params.get('bounding_box', (0, 0, 100, 100))
+            props.corners = EffectRenderer._get_building_corners(props.bounding_box)
+            props.pulse_size = GeometryCache.calculate_pulse_size(
+                progress,
+                effect_config.BUILDING_PULSE_AMPLITUDE,
+                effect_config.BUILDING_PULSE_FREQUENCY
+            )
+            props.border_width = max(effect_config.BUILDING_BORDER_WIDTH_BASE, int(confidence * effect_config.BUILDING_BORDER_WIDTH_SCALE))
+            props.corner_size = int(effect_config.BUILDING_CORNER_SIZE_BASE + confidence * effect_config.BUILDING_CORNER_SIZE_SCALE)
+            props.text_label = EffectRenderer._get_building_text_label(effect)
+            if props.text_label:
+                props.text_position = (
+                    props.bounding_box[0],
+                    props.bounding_box[1] - effect_config.BUILDING_TEXT_OFFSET_Y
+                )
+
+        return props
+
+    @staticmethod
+    def render_pluck(
+        overlay: np.ndarray,
+        effect: VisualEffect,
+        props: EffectRenderProps
+    ) -> np.ndarray:
+        x, y = effect.position
+        direction = effect.params.get('direction', 'none')
+
+        if direction in ['up', 'down']:
+            sign = 1 if direction == 'down' else -1
+            end_y = y + sign * props.line_length
+            cv2.line(overlay, (x, y), (x, end_y), effect.color, props.line_width)
+        else:
+            sign = 1 if direction == 'right' else -1
+            end_x = x + sign * props.line_length
+            cv2.line(overlay, (x, y), (end_x, y), effect.color, props.line_width)
+
+        cv2.circle(overlay, (x, y), props.current_size, effect.color, props.circle_width)
+        return overlay
+
+    @staticmethod
+    def render_note(
+        overlay: np.ndarray,
+        effect: VisualEffect,
+        props: EffectRenderProps,
+        render_config: RenderConfig
+    ) -> np.ndarray:
+        x, y = effect.position
+
+        cv2.circle(overlay, (x, y), props.current_size, effect.color, props.line_width)
+        cv2.circle(overlay, (x, y), props.inner_size, effect.color, -1)
+
+        if props.should_show_text and props.text_label:
+            cv2.putText(
+                overlay,
+                props.text_label,
+                props.text_position,
+                render_config.FONT_FAMILY,
+                render_config.FONT_SCALE_SMALL,
+                effect.color,
+                render_config.LINE_THICKNESS_DEFAULT
+            )
+        return overlay
+
+    @staticmethod
+    def render_ripple(
+        overlay: np.ndarray,
+        effect: VisualEffect,
+        props: EffectRenderProps
+    ) -> np.ndarray:
+        cv2.circle(
+            overlay,
+            effect.position,
+            props.current_size,
+            effect.color,
+            props.line_width
+        )
+        return overlay
+
+    @staticmethod
+    def render_pinch(
+        overlay: np.ndarray,
+        effect: VisualEffect,
+        props: EffectRenderProps,
+        effect_config: EffectConfig
+    ) -> np.ndarray:
+        x, y = effect.position
+
+        cv2.circle(overlay, (x, y), props.current_size, effect.color, effect_config.PINCH_OUTER_WIDTH)
+        cv2.circle(overlay, (x, y), props.inner_size, effect.color, effect_config.PINCH_INNER_FILLED)
+        return overlay
+
+    @staticmethod
+    def render_building_highlight(
+        overlay: np.ndarray,
+        effect: VisualEffect,
+        props: EffectRenderProps,
+        effect_config: EffectConfig,
+        render_config: RenderConfig
+    ) -> np.ndarray:
+        x1, y1, x2, y2 = props.bounding_box
+
+        cv2.rectangle(
+            overlay,
+            (x1 - props.pulse_size, y1 - props.pulse_size),
+            (x2 + props.pulse_size, y2 + props.pulse_size),
+            effect.color,
+            props.border_width
+        )
+
+        for cx, cy in props.corners:
+            cv2.circle(overlay, (cx, cy), props.corner_size, effect.color, -1)
+
+        if props.text_label:
+            cv2.putText(
+                overlay,
+                props.text_label,
+                props.text_position,
+                render_config.FONT_FAMILY,
+                render_config.FONT_SCALE_MEDIUM,
+                effect.color,
+                render_config.LINE_THICKNESS_DEFAULT
+            )
+        return overlay
+
+    @staticmethod
+    def render_waveform(
+        overlay: np.ndarray,
+        effect: VisualEffect,
+        progress: float,
+        effect_config: EffectConfig
+    ) -> np.ndarray:
+        x, y = effect.position
+        direction = effect.params.get('direction', (1, 0))
+        dx, dy = direction
+        length = int(effect.size * progress)
+
+        points_tuple = GeometryCache.calculate_waveform_points(
+            start_x=x,
+            start_y=y,
+            dx=float(dx),
+            dy=float(dy),
+            length=float(length),
+            progress=round(progress, 3),
+            num_points=effect_config.WAVEFORM_NUM_POINTS,
+            amplitude=effect_config.WAVEFORM_AMPLITUDE,
+            frequency=effect_config.WAVEFORM_FREQUENCY,
+            phase_scale=effect_config.WAVEFORM_PHASE_SCALE
+        )
+
+        if len(points_tuple) >= 2:
+            points_array = np.array(points_tuple, np.int32).reshape((-1, 1, 2))
+            cv2.polylines(overlay, [points_array], False, effect.color, effect_config.WAVEFORM_LINE_WIDTH)
+        return overlay
+
+    @staticmethod
+    def _get_note_text_label(effect: VisualEffect) -> str:
+        note_name = effect.params.get('note_name', '')
+        frequency = effect.params.get('frequency', 0)
+        if note_name:
+            return f"{note_name} ({int(frequency)}Hz)"
+        return ""
+
+    @staticmethod
+    def _get_building_text_label(effect: VisualEffect) -> str:
+        landmark_name = effect.params.get('landmark_name', '')
+        confidence = effect.params.get('confidence', 0.5)
+        if landmark_name:
+            return f"{landmark_name} ({confidence:.1%})"
+        return ""
+
+    @staticmethod
+    def _get_building_corners(bbox: Tuple[int, int, int, int]) -> List[Tuple[int, int]]:
+        x1, y1, x2, y2 = bbox
+        return [(x1, y1), (x2, y1), (x1, y2), (x2, y2)]
 
 
 class VirtualPickDetector:
@@ -535,29 +700,14 @@ class AREffectsRenderer:
         self,
         width: int = 1280,
         height: int = 720,
-        render_config: Optional[RenderConfig] = None,
-        effect_config: Optional[EffectConfig] = None,
-        color_config: Optional[ColorConfig] = None
+        config: Optional[SystemConfig] = None
     ):
         self.width = width
         self.height = height
-
-        self.render_config = render_config or RenderConfig()
-        self.effect_config = effect_config or EffectConfig()
-        self.color_config = color_config or ColorConfig()
+        self.config = config or SystemConfig.create_default()
 
         self.active_effects: deque = deque()
-        self.effect_history: deque = deque(maxlen=self.render_config.EFFECT_HISTORY_MAXLEN)
-
-        self.geometry_cache = GeometryCache()
-
-        self._draw_circle = DrawPrimitives.circle
-        self._draw_line = DrawPrimitives.line
-        self._draw_rect = DrawPrimitives.rectangle
-        self._draw_corners = DrawPrimitives.circles
-        self._draw_text = DrawPrimitives.text
-        self._draw_polyline = DrawPrimitives.polyline
-        self._add_weighted = DrawPrimitives.add_weighted
+        self.effect_history: deque = deque(maxlen=self.config.render.EFFECT_HISTORY_MAXLEN)
 
     def trigger_pluck_effect(
         self,
@@ -567,20 +717,19 @@ class AREffectsRenderer:
         color: Optional[Tuple[int, int, int]] = None
     ):
         effect_key = f'pluck_{direction}'
-        default_color = getattr(self.color_config, effect_key.upper(), self.color_config.PLUCK)
+        default_color = getattr(self.config.color, effect_key.upper(), self.config.color.PLUCK)
         effect_color = color or default_color
 
         effect = VisualEffect(
             effect_type='pluck',
             position=position,
-            size=self.effect_config.PLUCK_BASE_SIZE + velocity * self.effect_config.PLUCK_VELOCITY_SIZE_SCALE,
+            size=self.config.effect.PLUCK_BASE_SIZE + velocity * self.config.effect.PLUCK_VELOCITY_SIZE_SCALE,
             color=effect_color,
-            opacity=self.effect_config.PLUCK_BASE_OPACITY + velocity * self.effect_config.PLUCK_VELOCITY_OPACITY_SCALE,
-            duration=self.effect_config.PLUCK_BASE_DURATION + velocity * self.effect_config.PLUCK_VELOCITY_DURATION_SCALE,
+            opacity=self.config.effect.PLUCK_BASE_OPACITY + velocity * self.config.effect.PLUCK_VELOCITY_OPACITY_SCALE,
+            duration=self.config.effect.PLUCK_BASE_DURATION + velocity * self.config.effect.PLUCK_VELOCITY_DURATION_SCALE,
             start_time=time.time(),
             params={'direction': direction, 'velocity': velocity}
         )
-        effect.set_configs(self.effect_config, self.color_config)
 
         self.active_effects.append(effect)
         self.effect_history.append(effect)
@@ -593,22 +742,20 @@ class AREffectsRenderer:
         note_name: str,
         landmark_color: Optional[Tuple[int, int, int]] = None
     ):
-        base_color = landmark_color or self.color_config.NOTE
+        base_color = landmark_color or self.config.color.NOTE
 
         effect = VisualEffect(
             effect_type='note',
             position=position,
-            size=self.effect_config.NOTE_BASE_SIZE + volume * self.effect_config.NOTE_VOLUME_SIZE_SCALE,
+            size=self.config.effect.NOTE_BASE_SIZE + volume * self.config.effect.NOTE_VOLUME_SIZE_SCALE,
             color=base_color,
-            opacity=self.effect_config.NOTE_BASE_OPACITY + volume * self.effect_config.NOTE_VOLUME_OPACITY_SCALE,
-            duration=self.effect_config.NOTE_BASE_DURATION + volume * self.effect_config.NOTE_VOLUME_DURATION_SCALE,
+            opacity=self.config.effect.NOTE_BASE_OPACITY + volume * self.config.effect.NOTE_VOLUME_OPACITY_SCALE,
+            duration=self.config.effect.NOTE_BASE_DURATION + volume * self.config.effect.NOTE_VOLUME_DURATION_SCALE,
             start_time=time.time(),
             params={'frequency': frequency, 'note_name': note_name, 'volume': volume}
         )
-        effect.set_configs(self.effect_config, self.color_config)
 
         self.active_effects.append(effect)
-
         self._trigger_ripple_effect(position, volume, base_color)
 
     def _trigger_ripple_effect(
@@ -617,21 +764,20 @@ class AREffectsRenderer:
         volume: float,
         color: Tuple[int, int, int]
     ):
-        for i in range(self.effect_config.RIPPLE_WAVE_COUNT):
+        for i in range(self.config.effect.RIPPLE_WAVE_COUNT):
             effect = VisualEffect(
                 effect_type='ripple',
                 position=position,
-                size=self.effect_config.RIPPLE_BASE_SIZE,
+                size=self.config.effect.RIPPLE_BASE_SIZE,
                 color=color,
-                opacity=self.effect_config.RIPPLE_BASE_OPACITY - i * self.effect_config.RIPPLE_OPACITY_DECREMENT,
-                duration=self.effect_config.RIPPLE_BASE_DURATION + i * self.effect_config.RIPPLE_DURATION_INCREMENT,
-                start_time=time.time() + i * self.effect_config.RIPPLE_START_DELAY,
+                opacity=self.config.effect.RIPPLE_BASE_OPACITY - i * self.config.effect.RIPPLE_OPACITY_DECREMENT,
+                duration=self.config.effect.RIPPLE_BASE_DURATION + i * self.config.effect.RIPPLE_DURATION_INCREMENT,
+                start_time=time.time() + i * self.config.effect.RIPPLE_START_DELAY,
                 params={
-                    'max_size': self.effect_config.RIPPLE_MAX_SIZE_BASE + volume * self.effect_config.RIPPLE_MAX_SIZE_VOLUME_SCALE,
+                    'max_size': self.config.effect.RIPPLE_MAX_SIZE_BASE + volume * self.config.effect.RIPPLE_MAX_SIZE_VOLUME_SCALE,
                     'wave_idx': i
                 }
             )
-            effect.set_configs(self.effect_config, self.color_config)
             self.active_effects.append(effect)
 
     def trigger_pinch_effect(
@@ -642,14 +788,13 @@ class AREffectsRenderer:
         effect = VisualEffect(
             effect_type='pinch',
             position=position,
-            size=self.effect_config.PINCH_BASE_SIZE + strength * self.effect_config.PINCH_STRENGTH_SIZE_SCALE,
-            color=self.color_config.PINCH,
-            opacity=self.effect_config.PINCH_BASE_OPACITY + strength * self.effect_config.PINCH_STRENGTH_OPACITY_SCALE,
-            duration=self.effect_config.PINCH_DURATION,
+            size=self.config.effect.PINCH_BASE_SIZE + strength * self.config.effect.PINCH_STRENGTH_SIZE_SCALE,
+            color=self.config.color.PINCH,
+            opacity=self.config.effect.PINCH_BASE_OPACITY + strength * self.config.effect.PINCH_STRENGTH_OPACITY_SCALE,
+            duration=self.config.effect.PINCH_DURATION,
             start_time=time.time(),
             params={'strength': strength}
         )
-        effect.set_configs(self.effect_config, self.color_config)
         self.active_effects.append(effect)
 
     def trigger_building_highlight(
@@ -668,8 +813,8 @@ class AREffectsRenderer:
             position=(center_x, center_y),
             size=1.0,
             color=color,
-            opacity=self.effect_config.BUILDING_BASE_OPACITY + confidence * self.effect_config.BUILDING_CONFIDENCE_OPACITY_SCALE,
-            duration=self.effect_config.BUILDING_DURATION,
+            opacity=self.config.effect.BUILDING_BASE_OPACITY + confidence * self.config.effect.BUILDING_CONFIDENCE_OPACITY_SCALE,
+            duration=self.config.effect.BUILDING_DURATION,
             start_time=time.time(),
             params={
                 'bounding_box': bounding_box,
@@ -677,7 +822,6 @@ class AREffectsRenderer:
                 'confidence': confidence
             }
         )
-        effect.set_configs(self.effect_config, self.color_config)
         self.active_effects.append(effect)
 
     def trigger_waveform_effect(
@@ -692,19 +836,16 @@ class AREffectsRenderer:
             position=start_position,
             size=length,
             color=color,
-            opacity=self.effect_config.WAVEFORM_BASE_OPACITY,
-            duration=self.effect_config.WAVEFORM_DURATION,
+            opacity=self.config.effect.WAVEFORM_BASE_OPACITY,
+            duration=self.config.effect.WAVEFORM_DURATION,
             start_time=time.time(),
             params={'direction': direction}
         )
-        effect.set_configs(self.effect_config, self.color_config)
         self.active_effects.append(effect)
 
     def render(self, img: np.ndarray) -> np.ndarray:
         current_time = time.time()
-
         overlay = img.copy()
-
         to_remove = []
 
         for i, effect in enumerate(self.active_effects):
@@ -712,7 +853,6 @@ class AREffectsRenderer:
 
             if elapsed < 0:
                 continue
-
             if elapsed > effect.duration:
                 to_remove.append(i)
                 continue
@@ -720,320 +860,46 @@ class AREffectsRenderer:
             progress = elapsed / effect.duration
 
             if effect.effect_type == 'pluck':
-                self._render_pluck_effect(overlay, effect, progress)
+                props = EffectRenderer.calculate_props(effect, progress, self.config)
+                EffectRenderer.render_pluck(overlay, effect, props)
 
             elif effect.effect_type == 'note':
-                self._render_note_effect(overlay, effect, progress)
+                props = EffectRenderer.calculate_props(effect, progress, self.config)
+                EffectRenderer.render_note(overlay, effect, props, self.config.render)
 
             elif effect.effect_type == 'ripple':
-                self._render_ripple_effect(overlay, effect, progress)
+                props = EffectRenderer.calculate_props(effect, progress, self.config)
+                EffectRenderer.render_ripple(overlay, effect, props)
 
             elif effect.effect_type == 'pinch':
-                self._render_pinch_effect(overlay, effect, progress)
+                props = EffectRenderer.calculate_props(effect, progress, self.config)
+                EffectRenderer.render_pinch(overlay, effect, props, self.config.effect)
 
             elif effect.effect_type == 'building_highlight':
-                self._render_building_highlight(overlay, effect, progress)
+                props = EffectRenderer.calculate_props(effect, progress, self.config)
+                EffectRenderer.render_building_highlight(
+                    overlay, effect, props,
+                    self.config.effect, self.config.render
+                )
 
             elif effect.effect_type == 'waveform':
-                self._render_waveform_effect(overlay, effect, progress)
+                EffectRenderer.render_waveform(overlay, effect, progress, self.config.effect)
 
         for idx in reversed(to_remove):
             if idx < len(self.active_effects):
                 del self.active_effects[idx]
 
-        return self._add_weighted(overlay, self.render_config.OVERLAY_ALPHA, img, 1 - self.render_config.OVERLAY_ALPHA, 0, img)
-
-    def _render_pluck_effect(
-        self,
-        overlay: np.ndarray,
-        effect: VisualEffect,
-        progress: float
-    ):
-        x, y = effect.position
-        direction = effect.params.get('direction', 'none')
-        velocity = effect.params.get('velocity', 0.5)
-
-        props = effect.get_cached_props(progress)
-
-        if direction in ['up', 'down']:
-            sign = 1 if direction == 'down' else -1
-            end_y = y + sign * props.line_length
-            self._draw_line(
-                overlay,
-                (x, y),
-                (x, end_y),
-                effect.color,
-                props.line_width
-            )
-        else:
-            sign = 1 if direction == 'right' else -1
-            end_x = x + sign * props.line_length
-            self._draw_line(
-                overlay,
-                (x, y),
-                (end_x, y),
-                effect.color,
-                props.line_width
-            )
-
-        self._draw_circle(
-            overlay,
-            (x, y),
-            props.current_size,
-            effect.color,
-            props.circle_width
+        cv2.addWeighted(
+            overlay, self.config.render.OVERLAY_ALPHA,
+            img, 1 - self.config.render.OVERLAY_ALPHA,
+            0, img
         )
-
-    def _render_note_effect(
-        self,
-        overlay: np.ndarray,
-        effect: VisualEffect,
-        progress: float
-    ):
-        x, y = effect.position
-        volume = effect.params.get('volume', 0.5)
-
-        props = effect.get_cached_props(progress)
-
-        self._draw_circle(
-            overlay,
-            (x, y),
-            props.current_size,
-            effect.color,
-            props.line_width
-        )
-
-        self._draw_circle(
-            overlay,
-            (x, y),
-            props.inner_size,
-            effect.color,
-            -1
-        )
-
-        text_label = effect.get_text_label(self.render_config)
-        if text_label and effect.should_show_text(progress, self.render_config):
-            text_pos = effect.get_text_position((x, y), props.current_size, self.render_config)
-            self._draw_text(
-                overlay,
-                text_label,
-                text_pos,
-                self.render_config.FONT_FAMILY,
-                self.render_config.FONT_SCALE_SMALL,
-                effect.color,
-                self.render_config.LINE_THICKNESS_DEFAULT
-            )
-
-    def _render_ripple_effect(
-        self,
-        overlay: np.ndarray,
-        effect: VisualEffect,
-        progress: float
-    ):
-        x, y = effect.position
-
-        props = effect.get_cached_props(progress)
-
-        self._draw_circle(
-            overlay,
-            (x, y),
-            props.current_size,
-            effect.color,
-            props.line_width
-        )
-
-    def _render_pinch_effect(
-        self,
-        overlay: np.ndarray,
-        effect: VisualEffect,
-        progress: float
-    ):
-        x, y = effect.position
-
-        props = effect.get_cached_props(progress)
-
-        self._draw_circle(
-            overlay,
-            (x, y),
-            props.current_size,
-            effect.color,
-            self.effect_config.PINCH_OUTER_WIDTH
-        )
-
-        self._draw_circle(
-            overlay,
-            (x, y),
-            props.inner_size,
-            effect.color,
-            self.effect_config.PINCH_INNER_FILLED
-        )
-
-    def _render_building_highlight(
-        self,
-        overlay: np.ndarray,
-        effect: VisualEffect,
-        progress: float
-    ):
-        confidence = effect.params.get('confidence', 0.5)
-
-        props = effect.get_cached_props(progress)
-        bbox = effect.get_bounding_box()
-        x1, y1, x2, y2 = bbox
-
-        self._draw_rect(
-            overlay,
-            (x1 - props.pulse_size, y1 - props.pulse_size),
-            (x2 + props.pulse_size, y2 + props.pulse_size),
-            effect.color,
-            props.border_width
-        )
-
-        corners = effect.get_corners()
-        self._draw_corners(
-            overlay,
-            corners,
-            props.corner_size,
-            effect.color,
-            -1
-        )
-
-        text_label = effect.get_text_label(self.render_config)
-        if text_label:
-            self._draw_text(
-                overlay,
-                text_label,
-                (x1, y1 - self.effect_config.BUILDING_TEXT_OFFSET_Y),
-                self.render_config.FONT_FAMILY,
-                self.render_config.FONT_SCALE_MEDIUM,
-                effect.color,
-                self.render_config.LINE_THICKNESS_DEFAULT
-            )
-
-    def _render_waveform_effect(
-        self,
-        overlay: np.ndarray,
-        effect: VisualEffect,
-        progress: float
-    ):
-        x, y = effect.position
-        direction = effect.params.get('direction', (1, 0))
-
-        dx, dy = direction
-        length = int(effect.size * progress)
-
-        points_tuple = self.geometry_cache.calculate_waveform_points_cached(
-            start_x=x,
-            start_y=y,
-            dx=float(dx),
-            dy=float(dy),
-            length=float(length),
-            progress=round(progress, 3),
-            num_points=self.effect_config.WAVEFORM_NUM_POINTS,
-            amplitude=self.effect_config.WAVEFORM_AMPLITUDE,
-            frequency=self.effect_config.WAVEFORM_FREQUENCY,
-            phase_scale=self.effect_config.WAVEFORM_PHASE_SCALE
-        )
-
-        if len(points_tuple) >= 2:
-            self._draw_polyline(
-                overlay,
-                [points_tuple],
-                False,
-                effect.color,
-                self.effect_config.WAVEFORM_LINE_WIDTH
-            )
+        return img
 
     def clear_effects(self):
         self.active_effects.clear()
-        GeometryCache.calculate_waveform_points_cached.cache_clear()
-        GeometryCache.interpolate_color_cached.cache_clear()
-        GeometryCache.calculate_pulse_size_cached.cache_clear()
-
-
-class DrawPrimitives:
-    @staticmethod
-    def circle(
-        img: np.ndarray,
-        center: Tuple[int, int],
-        radius: int,
-        color: Tuple[int, int, int],
-        thickness: int
-    ) -> np.ndarray:
-        cv2.circle(img, center, radius, color, thickness)
-        return img
-
-    @staticmethod
-    def line(
-        img: np.ndarray,
-        pt1: Tuple[int, int],
-        pt2: Tuple[int, int],
-        color: Tuple[int, int, int],
-        thickness: int
-    ) -> np.ndarray:
-        cv2.line(img, pt1, pt2, color, thickness)
-        return img
-
-    @staticmethod
-    def rectangle(
-        img: np.ndarray,
-        pt1: Tuple[int, int],
-        pt2: Tuple[int, int],
-        color: Tuple[int, int, int],
-        thickness: int
-    ) -> np.ndarray:
-        cv2.rectangle(img, pt1, pt2, color, thickness)
-        return img
-
-    @staticmethod
-    def circles(
-        img: np.ndarray,
-        centers: List[Tuple[int, int]],
-        radius: int,
-        color: Tuple[int, int, int],
-        thickness: int
-    ) -> np.ndarray:
-        for cx, cy in centers:
-            cv2.circle(img, (cx, cy), radius, color, thickness)
-        return img
-
-    @staticmethod
-    def text(
-        img: np.ndarray,
-        text: str,
-        org: Tuple[int, int],
-        font_face: int,
-        font_scale: float,
-        color: Tuple[int, int, int],
-        thickness: int
-    ) -> np.ndarray:
-        cv2.putText(img, text, org, font_face, font_scale, color, thickness)
-        return img
-
-    @staticmethod
-    def polyline(
-        img: np.ndarray,
-        pts: Any,
-        is_closed: bool,
-        color: Tuple[int, int, int],
-        thickness: int
-    ) -> np.ndarray:
-        if isinstance(pts[0], tuple):
-            pts_array = np.array(pts[0], np.int32).reshape((-1, 1, 2))
-            cv2.polylines(img, [pts_array], is_closed, color, thickness)
-        else:
-            cv2.polylines(img, pts, is_closed, color, thickness)
-        return img
-
-    @staticmethod
-    def add_weighted(
-        src1: np.ndarray,
-        alpha: float,
-        src2: np.ndarray,
-        beta: float,
-        gamma: float,
-        dst: np.ndarray
-    ) -> np.ndarray:
-        return cv2.addWeighted(src1, alpha, src2, beta, gamma, dst)
+        GeometryCache.calculate_waveform_points.cache_clear()
+        GeometryCache.calculate_pulse_size.cache_clear()
 
 
 class GestureInteractionEngine:
@@ -1041,6 +907,7 @@ class GestureInteractionEngine:
         self,
         width: int = 1280,
         height: int = 720,
+        config: Optional[SystemConfig] = None,
         gesture_config: Optional[GestureConfig] = None,
         render_config: Optional[RenderConfig] = None,
         effect_config: Optional[EffectConfig] = None,
@@ -1049,18 +916,41 @@ class GestureInteractionEngine:
         self.width = width
         self.height = height
 
-        self.gesture_config = gesture_config or GestureConfig()
-        self.render_config = render_config or RenderConfig()
-        self.effect_config = effect_config or EffectConfig()
-        self.color_config = color_config or ColorConfig()
+        if config is None:
+            config = SystemConfig.create_default()
+            if gesture_config:
+                config = SystemConfig(
+                    gesture=gesture_config,
+                    render=config.render,
+                    effect=config.effect,
+                    color=config.color
+                )
+            if render_config:
+                config = SystemConfig(
+                    gesture=config.gesture,
+                    render=render_config,
+                    effect=config.effect,
+                    color=config.color
+                )
+            if effect_config:
+                config = SystemConfig(
+                    gesture=config.gesture,
+                    render=config.render,
+                    effect=effect_config,
+                    color=config.color
+                )
+            if color_config:
+                config = SystemConfig(
+                    gesture=config.gesture,
+                    render=config.render,
+                    effect=config.effect,
+                    color=color_config
+                )
 
-        self.pick_detector = VirtualPickDetector(config=self.gesture_config)
-        self.effects_renderer = AREffectsRenderer(
-            width, height,
-            render_config=self.render_config,
-            effect_config=self.effect_config,
-            color_config=self.color_config
-        )
+        self.config = config
+
+        self.pick_detector = VirtualPickDetector(config=self.config.gesture)
+        self.effects_renderer = AREffectsRenderer(width, height, config=self.config)
 
         self.left_hand_state: Optional[GestureState] = None
         self.right_hand_state: Optional[GestureState] = None
@@ -1119,7 +1009,7 @@ class GestureInteractionEngine:
             self.current_pitch_offset = left_state.pitch_offset
             interaction_info['pitch_offset'] = left_state.pitch_offset
 
-            if left_state.pinch_strength > self.gesture_config.PINCH_VOLUME_THRESHOLD:
+            if left_state.pinch_strength > self.config.gesture.PINCH_VOLUME_THRESHOLD:
                 self.effects_renderer.trigger_pinch_effect(
                     position=left_state.hand_position,
                     strength=left_state.pinch_strength
