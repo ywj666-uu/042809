@@ -4,6 +4,9 @@ numpy>=1.19.0
 pygame>=2.0.0
 scipy>=1.6.0
 
+# 工业遗产吉他系统依赖
+# ultralytics>=8.0.0          # 用于YOLOv10建筑检测（视觉感知层）
+
 # 可选依赖（用于高级功能）
 # numba>=0.53.0          # 用于计算加速波形生成（已内联在 audio_effects.py 中优化
 # pyserial>=3.5.0          # 用于触觉反馈手套串口通信
